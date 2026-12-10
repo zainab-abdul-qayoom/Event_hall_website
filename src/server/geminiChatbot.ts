@@ -7,7 +7,14 @@ import {
   type Part,
 } from '@google/genai';
 import { and, asc, desc, eq, gt, inArray, lt, or } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
+import {
+  calculateStandaloneEstimate,
+  checkStandaloneAvailability,
+  getStandaloneCatalogPayload,
+  getStandaloneState,
+  reconcileStandaloneExpiredHolds,
+} from './standaloneStore.ts';
 import {
   allocations,
   changeRequests,
@@ -355,6 +362,143 @@ async function executeCustomerTool(
 ): Promise<{ result: unknown; summary: string; mutated?: boolean }> {
   const emailLower = ctx.email.toLowerCase();
 
+  if (!isDatabaseConfigured()) {
+    reconcileStandaloneExpiredHolds();
+    const s = getStandaloneState();
+    switch (name) {
+      case 'getCustomerPortfolio': {
+        const focusRef = typeof args.focusBookingRef === 'string' ? args.focusBookingRef.trim().toUpperCase() : '';
+        const myInqs = s.inquiries.filter((i) => i.userUid === ctx.uid || i.contactEmail.toLowerCase() === emailLower);
+        const inqIds = new Set(myInqs.map((i) => i.id));
+        const myQuotes = s.quotes.filter((q) => inqIds.has(q.inquiryId));
+        const myRes = s.reservations.filter((r) => r.userUid === ctx.uid || r.customerEmail.toLowerCase() === emailLower);
+        const filteredRes = focusRef ? myRes.filter((r) => r.bookingRef === focusRef) : myRes;
+        const resIds = new Set(myRes.map((r) => r.id));
+        const myPays = s.payments.filter((p) => resIds.has(p.reservationId));
+        return {
+          summary: `Loaded ${myRes.length} reservations, ${myQuotes.length} quotes, ${myInqs.length} inquiries`,
+          result: {
+            reservations: filteredRes.map((r) => ({
+              bookingRef: r.bookingRef,
+              eventType: r.eventType,
+              spaceSlug: r.spaceSlug,
+              eventDate: r.eventDate,
+              startTime: r.startTime,
+              endTime: r.endTime,
+              guestCount: r.guestCount,
+              status: r.status,
+              holdExpiresAt: r.holdExpiresAt,
+              totalFormatted: fmtUsd(r.totalCents),
+              depositPaidFormatted: fmtUsd(r.depositPaidCents),
+              balanceDueFormatted: fmtUsd(r.balanceDueCents),
+              balanceDueDate: r.balanceDueDate,
+              checklist: r.checklist,
+              runOfShow: r.runOfShow,
+              vendors: r.vendors,
+              guestDetails: r.guestDetails,
+            })),
+            quotes: myQuotes.map((q) => ({
+              quoteNumber: q.quoteNumber,
+              version: q.version,
+              spaceSlug: q.spaceSlug,
+              eventDate: q.eventDate,
+              status: q.status,
+              totalFormatted: fmtUsd(q.totalCents),
+              depositRequiredFormatted: fmtUsd(q.depositRequiredCents),
+              expiresAt: q.expiresAt,
+              termsSnapshot: q.termsSnapshot,
+            })),
+            inquiries: myInqs.map((i) => ({
+              referenceCode: i.referenceCode,
+              eventType: i.eventType,
+              spaceSlug: i.spaceSlug,
+              eventDate: i.eventDate,
+              guestCount: i.guestCount,
+              status: i.status,
+            })),
+            payments: myPays.map((p) => ({
+              providerRef: p.providerRef,
+              amountFormatted: fmtUsd(p.amountCents),
+              paymentType: p.paymentType,
+              status: p.status,
+            })),
+          },
+        };
+      }
+      case 'checkSpaceAvailability': {
+        const spaceSlug = String(args.spaceSlug ?? 'grand-ballroom');
+        const eventDate = String(args.eventDate ?? '');
+        const availability = checkStandaloneAvailability({
+          spaceSlug,
+          eventDate,
+          startTime: String(args.startTime ?? '17:00'),
+          endTime: String(args.endTime ?? '22:00'),
+          guestCount: Number(args.guestCount ?? 100),
+          layoutPreference: typeof args.layoutPreference === 'string' ? args.layoutPreference : undefined,
+        });
+        return { summary: `${spaceSlug} on ${eventDate}: ${availability.available ? 'Available' : 'Unavailable'}`, result: availability };
+      }
+      case 'calculatePackageQuoteEstimate': {
+        const estimate = calculateStandaloneEstimate({
+          spaceSlug: String(args.spaceSlug ?? 'grand-ballroom'),
+          packageSlug: typeof args.packageSlug === 'string' ? args.packageSlug : undefined,
+          addOnIds: Array.isArray(args.addOnIds) ? args.addOnIds.map(String) : [],
+          hours: args.hours ? Number(args.hours) : undefined,
+        });
+        return {
+          summary: `Server estimate ${fmtUsd(estimate.totalCents)} (Deposit ${fmtUsd(estimate.depositRequiredCents)})`,
+          result: { ...estimate, totalFormatted: fmtUsd(estimate.totalCents), depositRequiredFormatted: fmtUsd(estimate.depositRequiredCents) },
+        };
+      }
+      case 'getVenueCatalogInfo': {
+        const cat = getStandaloneCatalogPayload();
+        return { summary: `Fetched ${cat.spaces.length} spaces, ${cat.packages.length} packages, ${cat.faqs.length} policies`, result: cat };
+      }
+      case 'addReservationChecklistTask': {
+        const bookingRef = String(args.bookingRef ?? '').trim().toUpperCase();
+        const resRow = s.reservations.find((r) => r.bookingRef === bookingRef);
+        if (!resRow) return { summary: `Reservation ${bookingRef} not found`, result: { error: 'Reservation not found.' } };
+        if (resRow.userUid !== ctx.uid && resRow.customerEmail.toLowerCase() !== emailLower) {
+          return { summary: 'Permission denied', result: { error: 'Forbidden.' } };
+        }
+        const nextTask = {
+          id: `ai-${Date.now().toString(36)}`,
+          title: String(args.title ?? '').trim().slice(0, 140),
+          dueLabel: String(args.dueLabel ?? 'Before event').trim().slice(0, 40),
+          completed: false,
+        };
+        resRow.checklist = [...resRow.checklist, nextTask];
+        resRow.updatedAt = new Date();
+        return { summary: `Added task "${nextTask.title}" to ${bookingRef}`, mutated: true, result: { added: nextTask } };
+      }
+      case 'addRunOfShowCue': {
+        const bookingRef = String(args.bookingRef ?? '').trim().toUpperCase();
+        const resRow = s.reservations.find((r) => r.bookingRef === bookingRef);
+        if (!resRow) return { summary: `Reservation ${bookingRef} not found`, result: { error: 'Reservation not found.' } };
+        if (resRow.userUid !== ctx.uid && resRow.customerEmail.toLowerCase() !== emailLower) {
+          return { summary: 'Permission denied', result: { error: 'Forbidden.' } };
+        }
+        const validCat = ['setup', 'guest', 'catering', 'av', 'strike'].includes(String(args.category))
+          ? (String(args.category) as 'setup' | 'guest' | 'catering' | 'av' | 'strike')
+          : 'guest';
+        const newCue = {
+          id: `ros-${Date.now().toString(36)}`,
+          time: String(args.time ?? '18:00').slice(0, 5),
+          durationMins: Math.max(5, Math.min(360, Number(args.durationMins ?? 45))),
+          title: String(args.title ?? 'Program Cue').slice(0, 140),
+          location: String(args.location ?? 'Main Hall').slice(0, 80),
+          lead: String(args.lead ?? 'Venue Captain').slice(0, 80),
+          category: validCat,
+        };
+        resRow.runOfShow = [...resRow.runOfShow, newCue].sort((a, b) => a.time.localeCompare(b.time));
+        resRow.updatedAt = new Date();
+        return { summary: `Scheduled "${newCue.title}" at ${newCue.time} in ${bookingRef}`, mutated: true, result: { cue: newCue } };
+      }
+      default:
+        return { summary: `Unknown tool ${name}`, result: { error: 'Unsupported tool.' } };
+    }
+  }
+
   switch (name) {
     case 'getCustomerPortfolio': {
       const focusRef = typeof args.focusBookingRef === 'string' ? args.focusBookingRef.trim().toUpperCase() : '';
@@ -602,6 +746,106 @@ async function executeStaffTool(
   ctx: { email: string; role: string },
 ): Promise<{ result: unknown; summary: string; mutated?: boolean }> {
   const isManager = ctx.role === 'manager' || ctx.role === 'admin';
+
+  if (!isDatabaseConfigured()) {
+    reconcileStandaloneExpiredHolds();
+    const s = getStandaloneState();
+    switch (name) {
+      case 'getOperationsSnapshot': {
+        const settledRevenueCents = s.payments
+          .filter((p) => p.status === 'succeeded' || p.status === 'partially_refunded')
+          .reduce((acc, p) => acc + p.amountCents, 0);
+        const outstandingBalanceCents = s.reservations
+          .filter((r) => r.status === 'confirmed' || r.status === 'held')
+          .reduce((acc, r) => acc + r.balanceDueCents, 0);
+        const activeHolds = s.reservations.filter((r) => r.status === 'held');
+        return {
+          summary: `Snapshot: ${s.reservations.length} bookings, ${fmtUsd(settledRevenueCents)} settled, ${activeHolds.length} holds`,
+          result: {
+            inquiriesByStatus: {
+              new: s.inquiries.filter((i) => i.status === 'new').length,
+              reviewing: s.inquiries.filter((i) => i.status === 'reviewing').length,
+              quoted: s.inquiries.filter((i) => i.status === 'quoted').length,
+              converted: s.inquiries.filter((i) => i.status === 'converted').length,
+            },
+            reservationsByStatus: {
+              confirmed: s.reservations.filter((r) => r.status === 'confirmed').length,
+              held: activeHolds.length,
+              completed: s.reservations.filter((r) => r.status === 'completed').length,
+              canceledPendingRefund: s.reservations.filter((r) => r.status === 'canceled' && r.refundStatus === 'pending').length,
+            },
+            settledRevenue: fmtUsd(settledRevenueCents),
+            outstandingCollectibleBalance: fmtUsd(outstandingBalanceCents),
+            pendingTours: s.tours.filter((t) => t.status === 'pending').length,
+            pendingChangeRequests: s.changeRequests.filter((c) => c.status === 'pending').length,
+            activeHolds,
+          },
+        };
+      }
+      case 'searchPipelineAndBookings': {
+        const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+        const matchQuery = (fields: Array<string | null | undefined>) => !q || fields.some((f) => (f ?? '').toLowerCase().includes(q));
+        return {
+          summary: `Searched ${s.inquiries.length} inquiries, ${s.reservations.length} reservations`,
+          result: {
+            matchedInquiries: s.inquiries.filter((i) => matchQuery([i.referenceCode, i.contactName, i.contactEmail, i.eventType])).slice(0, 8),
+            matchedReservations: s.reservations.filter((r) => matchQuery([r.bookingRef, r.customerName, r.customerEmail, r.eventType])).slice(0, 8),
+            matchedTours: s.tours.filter((t) => matchQuery([t.referenceCode, t.contactName, t.eventType])).slice(0, 5),
+          },
+        };
+      }
+      case 'inspectSpaceConflicts': {
+        const avail = checkStandaloneAvailability({
+          spaceSlug: String(args.spaceSlug ?? 'grand-ballroom'),
+          eventDate: String(args.eventDate ?? ''),
+          startTime: String(args.startTime ?? '17:00'),
+          endTime: String(args.endTime ?? '22:00'),
+          guestCount: Number(args.guestCount ?? 100),
+        });
+        return { summary: `Conflict check ${args.spaceSlug}: ${avail.available ? 'Clear' : 'Conflict detected'}`, result: avail };
+      }
+      case 'simulateServerQuote': {
+        const discountDollars = Number(args.discountDollars ?? 0);
+        const discountCents = discountDollars > 0 && isManager ? Math.round(discountDollars * 100) : 0;
+        const est = calculateStandaloneEstimate({
+          spaceSlug: String(args.spaceSlug ?? 'grand-ballroom'),
+          packageSlug: typeof args.packageSlug === 'string' ? args.packageSlug : undefined,
+          addOnIds: Array.isArray(args.addOnIds) ? args.addOnIds.map(String) : [],
+          hours: args.hours ? Number(args.hours) : undefined,
+          discountCents,
+        });
+        return {
+          summary: `Previewed quote: ${fmtUsd(est.totalCents)}`,
+          result: { ...est, totalFormatted: fmtUsd(est.totalCents), depositRequiredFormatted: fmtUsd(est.depositRequiredCents) },
+        };
+      }
+      case 'updateInquiryWorkflow': {
+        const ref = String(args.referenceCode ?? '').trim().toUpperCase();
+        const inq = s.inquiries.find((i) => i.referenceCode === ref);
+        if (!inq) return { summary: `Inquiry ${ref} not found`, result: { error: 'Inquiry not found.' } };
+        if (typeof args.status === 'string' && ['new', 'reviewing', 'quoted', 'closed'].includes(args.status.trim().toLowerCase())) {
+          inq.status = args.status.trim().toLowerCase();
+        }
+        if (typeof args.staffNotes === 'string' && args.staffNotes.trim()) {
+          inq.staffNotes = inq.staffNotes ? `${inq.staffNotes}\n[Copilot Note] ${args.staffNotes.trim()}` : args.staffNotes.trim();
+        }
+        inq.updatedAt = new Date();
+        return { summary: `Updated ${ref} -> ${inq.status}`, mutated: true, result: inq };
+      }
+      case 'manageTourStatus': {
+        const ref = String(args.referenceCode ?? '').trim().toUpperCase();
+        const nextStatus = String(args.status ?? '').trim().toLowerCase();
+        const tour = s.tours.find((t) => t.referenceCode === ref);
+        if (!tour || !['pending', 'scheduled', 'completed', 'canceled'].includes(nextStatus)) {
+          return { summary: 'Invalid tour or status', result: { error: 'Tour not found or invalid status.' } };
+        }
+        tour.status = nextStatus;
+        return { summary: `Tour ${ref} marked ${tour.status}`, mutated: true, result: tour };
+      }
+      default:
+        return { summary: `Unknown staff tool ${name}`, result: { error: 'Unsupported staff tool.' } };
+    }
+  }
 
   switch (name) {
     case 'getOperationsSnapshot': {

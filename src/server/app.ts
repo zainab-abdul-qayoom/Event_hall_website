@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import express, { type Express, type Response } from 'express';
 import { and, asc, desc, eq, gt, inArray, lt, or } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import {
   allocations,
   auditEvents,
@@ -34,6 +34,40 @@ import {
   recordAuditAndOutboxTx,
 } from '../services/bookingEngine.ts';
 import { runEventHallChatbot, type ChatTurnMessage } from './geminiChatbot.ts';
+import {
+  getStandaloneCatalogPayload,
+  getStandalonePublicSchedule,
+  syncStandaloneUser,
+} from './standaloneStore.ts';
+import {
+  standaloneAcceptQuote,
+  standaloneAdminBlackout,
+  standaloneAdminCreateQuote,
+  standaloneAdminExtendHold,
+  standaloneAdminManualReservation,
+  standaloneAdminOverview,
+  standaloneAdminRefund,
+  standaloneAdminReleaseBlackout,
+  standaloneAdminResolveChangeRequest,
+  standaloneAdminUpdateGallery,
+  standaloneAdminUpdateInquiry,
+  standaloneAdminUpdateReservationStatus,
+  standaloneAdminUpdateTour,
+  standaloneAdminUpdateUserRole,
+  standaloneAuthSync,
+  standaloneAvailability,
+  standaloneCancelReservation,
+  standaloneChangeRequest,
+  standaloneCheckoutPayment,
+  standaloneChecklist,
+  standaloneCreateInquiry,
+  standaloneCreateTour,
+  standaloneEstimate,
+  standaloneIcs,
+  standaloneLookupInquiry,
+  standaloneMeOverview,
+  standalonePlanning,
+} from './standaloneHandlers.ts';
 
 const OWNER_ADMIN_EMAIL = 'gondalzainab34@gmail.com';
 
@@ -108,20 +142,32 @@ export function createApiApp(): Express {
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/v1/health', (_req, res) => {
+    const dbConfigured = isDatabaseConfigured();
     res.json({
       ok: true,
       service: 'eventhall-api',
-      dbConfigured: Boolean(process.env['SQL_HOST'] && process.env['SQL_DB_NAME']),
+      dbConfigured,
+      mode: dbConfigured ? 'cloudsql' : 'standalone',
     });
   });
 
   // Ensure catalog seed lazily on API requests (never eager on startup)
-  app.use('/api', async (_req, res, next) => {
+  app.use('/api', async (req: AuthRequest & { catalogFallback?: boolean }, res, next) => {
+    if (!isDatabaseConfigured()) {
+      next();
+      return;
+    }
     try {
       await ensureSeeded();
       next();
     } catch (err) {
       console.error('Database initialization error:', err);
+      // Never block public catalog or public availability calendar on transient DB startup errors
+      if (req.path === '/v1/catalog' || req.path === '/v1/public-schedule') {
+        req.catalogFallback = true;
+        next();
+        return;
+      }
       sendError(res, 503, 'Service temporarily unavailable while initializing venue catalog.');
     }
   });
@@ -129,7 +175,11 @@ export function createApiApp(): Express {
   // ---------------------------------------------------------------------------
   // PUBLIC DISCOVERY & AVAILABILITY ENDPOINTS
   // ---------------------------------------------------------------------------
-  app.get('/api/v1/catalog', async (_req, res) => {
+  app.get('/api/v1/catalog', async (req: AuthRequest & { catalogFallback?: boolean }, res) => {
+    if (!isDatabaseConfigured() || req.catalogFallback) {
+      res.json(getStandaloneCatalogPayload());
+      return;
+    }
     try {
       const [spaceRows, galleryRows, packageRows, faqRows, testimonialRows] = await Promise.all([
         db.select().from(spaces).where(eq(spaces.published, true)).orderBy(asc(spaces.sortOrder)),
@@ -139,6 +189,11 @@ export function createApiApp(): Express {
         db.select().from(testimonials).where(eq(testimonials.published, true)),
       ]);
 
+      if (spaceRows.length === 0) {
+        res.json(getStandaloneCatalogPayload());
+        return;
+      }
+
       res.json({
         spaces: spaceRows,
         gallery: galleryRows,
@@ -147,14 +202,18 @@ export function createApiApp(): Express {
         testimonials: testimonialRows,
       });
     } catch (err) {
-      console.error('GET /api/v1/catalog failed:', err);
-      sendError(res, 500, 'Failed to load venue catalog.');
+      console.error('GET /api/v1/catalog failed, serving curated venue catalog fallback:', err);
+      res.json(getStandaloneCatalogPayload());
     }
   });
 
-  app.get('/api/v1/public-schedule', async (req, res) => {
+  app.get('/api/v1/public-schedule', async (req: AuthRequest & { catalogFallback?: boolean }, res) => {
+    const spaceSlug = sanitizeText(req.query.spaceSlug, 60);
+    if (!isDatabaseConfigured() || req.catalogFallback) {
+      res.json(getStandalonePublicSchedule(spaceSlug || undefined));
+      return;
+    }
     try {
-      const spaceSlug = sanitizeText(req.query.spaceSlug, 60);
       await db.transaction(async (tx) => {
         await reconcileExpiredHoldsTx(tx);
       });
@@ -184,12 +243,16 @@ export function createApiApp(): Express {
 
       res.json({ blocks: rows });
     } catch (err) {
-      console.error('GET /api/v1/public-schedule failed:', err);
-      sendError(res, 500, 'Failed to load public schedule.');
+      console.error('GET /api/v1/public-schedule failed, serving schedule fallback:', err);
+      res.json(getStandalonePublicSchedule(spaceSlug || undefined));
     }
   });
 
-  app.get('/api/v1/availability', async (req, res) => {
+  app.get('/api/v1/availability', async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAvailability(req, res);
+      return;
+    }
     try {
       const spaceSlug = sanitizeText(req.query.spaceSlug, 60);
       const eventDate = sanitizeText(req.query.eventDate, 12);
@@ -223,7 +286,11 @@ export function createApiApp(): Express {
     }
   });
 
-  app.post('/api/v1/estimate', async (req, res) => {
+  app.post('/api/v1/estimate', async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneEstimate(req, res);
+      return;
+    }
     try {
       const spaceSlug = sanitizeText(req.body?.spaceSlug, 60);
       const packageSlug = sanitizeText(req.body?.packageSlug, 60) || undefined;
@@ -252,6 +319,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/inquiries', optionalAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneCreateInquiry(req, res);
+      return;
+    }
     try {
       const contactName = sanitizeText(req.body?.contactName, 120);
       const contactEmail = sanitizeText(req.body?.contactEmail, 160).toLowerCase();
@@ -377,7 +448,11 @@ export function createApiApp(): Express {
     }
   });
 
-  app.post('/api/v1/tour-requests', async (req, res) => {
+  app.post('/api/v1/tour-requests', async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneCreateTour(req, res);
+      return;
+    }
     try {
       const contactName = sanitizeText(req.body?.contactName, 120);
       const contactEmail = sanitizeText(req.body?.contactEmail, 160).toLowerCase();
@@ -437,7 +512,11 @@ export function createApiApp(): Express {
     }
   });
 
-  app.get('/api/v1/inquiries/lookup', async (req, res) => {
+  app.get('/api/v1/inquiries/lookup', async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneLookupInquiry(req, res);
+      return;
+    }
     try {
       const ref = sanitizeText(req.query.referenceCode, 40).toUpperCase();
       const email = sanitizeText(req.query.email, 160).toLowerCase();
@@ -473,6 +552,10 @@ export function createApiApp(): Express {
   // AUTH & CUSTOMER SELF-SERVICE PORTAL (/api/v1/auth, /api/v1/me, /api/v1/quotes, /api/v1/payments)
   // ---------------------------------------------------------------------------
   app.post('/api/v1/auth/sync', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAuthSync(req, res);
+      return;
+    }
     try {
       const uid = req.user!.uid;
       const email = req.user!.email ?? '';
@@ -486,6 +569,10 @@ export function createApiApp(): Express {
   });
 
   app.get('/api/v1/me/overview', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneMeOverview(req, res);
+      return;
+    }
     try {
       const uid = req.user!.uid;
       const email = (req.user!.email ?? '').toLowerCase();
@@ -551,6 +638,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/quotes/:id/accept', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAcceptQuote(req, res);
+      return;
+    }
     try {
       const quoteId = Number(req.params.id);
       if (!Number.isInteger(quoteId) || quoteId <= 0) {
@@ -738,6 +829,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/payments/checkout', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneCheckoutPayment(req, res);
+      return;
+    }
     try {
       const reservationId = Number(req.body?.reservationId);
       const paymentType = req.body?.paymentType === 'balance' ? 'balance' : 'deposit';
@@ -972,6 +1067,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/reservations/:id/change-requests', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneChangeRequest(req, res);
+      return;
+    }
     try {
       const reservationId = Number(req.params.id);
       const proposedSpaceSlug = sanitizeText(req.body?.proposedSpaceSlug, 60);
@@ -1036,6 +1135,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/reservations/:id/cancel', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneCancelReservation(req, res);
+      return;
+    }
     try {
       const reservationId = Number(req.params.id);
       const reason = sanitizeText(req.body?.reason, 500);
@@ -1113,6 +1216,10 @@ export function createApiApp(): Express {
   });
 
   app.patch('/api/v1/reservations/:id/checklist', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneChecklist(req, res);
+      return;
+    }
     try {
       const reservationId = Number(req.params.id);
       const itemId = sanitizeText(req.body?.itemId, 40);
@@ -1149,6 +1256,10 @@ export function createApiApp(): Express {
   });
 
   app.get('/api/v1/reservations/:id/ics', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneIcs(req, res);
+      return;
+    }
     try {
       const reservationId = Number(req.params.id);
       const uid = req.user!.uid;
@@ -1195,6 +1306,10 @@ export function createApiApp(): Express {
   // STAFF OPERATIONS DASHBOARD (/api/v1/admin/*)
   // ---------------------------------------------------------------------------
   app.get('/api/v1/admin/overview', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminOverview(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isStaffRole(userRecord.role)) {
@@ -1256,6 +1371,10 @@ export function createApiApp(): Express {
   });
 
   app.patch('/api/v1/admin/inquiries/:id', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminUpdateInquiry(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isStaffRole(userRecord.role)) {
@@ -1312,6 +1431,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/admin/quotes', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminCreateQuote(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isStaffRole(userRecord.role)) {
@@ -1451,6 +1574,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/admin/reservations/manual', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminManualReservation(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isStaffRole(userRecord.role)) {
@@ -1607,6 +1734,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/admin/blackouts', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminBlackout(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isManagerOrAdmin(userRecord.role)) {
@@ -1695,6 +1826,10 @@ export function createApiApp(): Express {
   });
 
   app.delete('/api/v1/admin/blackouts/:id', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminReleaseBlackout(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isManagerOrAdmin(userRecord.role)) {
@@ -1729,6 +1864,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/admin/change-requests/:id/resolve', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminResolveChangeRequest(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isManagerOrAdmin(userRecord.role)) {
@@ -1890,6 +2029,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/admin/payments/:id/refund', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminRefund(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isManagerOrAdmin(userRecord.role)) {
@@ -1967,6 +2110,10 @@ export function createApiApp(): Express {
   });
 
   app.patch('/api/v1/admin/reservations/:id/status', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminUpdateReservationStatus(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isManagerOrAdmin(userRecord.role)) {
@@ -2023,6 +2170,10 @@ export function createApiApp(): Express {
   });
 
   app.patch('/api/v1/admin/gallery/:id', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminUpdateGallery(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isStaffRole(userRecord.role)) {
@@ -2058,6 +2209,10 @@ export function createApiApp(): Express {
   });
 
   app.patch('/api/v1/admin/users/:id/role', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminUpdateUserRole(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (userRecord.role !== 'admin') {
@@ -2108,6 +2263,10 @@ export function createApiApp(): Express {
   // CUSTOMER & STAFF EVENT PLANNING + GEMINI AI CONCIERGE / COPILOT
   // ---------------------------------------------------------------------------
   app.patch('/api/v1/reservations/:id/planning', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standalonePlanning(req, res);
+      return;
+    }
     try {
       const reservationId = Number(req.params.id);
       if (!Number.isInteger(reservationId) || reservationId <= 0) {
@@ -2216,6 +2375,10 @@ export function createApiApp(): Express {
   });
 
   app.patch('/api/v1/admin/tours/:id', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminUpdateTour(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isStaffRole(userRecord.role)) {
@@ -2262,6 +2425,10 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/v1/admin/reservations/:id/extend-hold', requireAuth, async (req: AuthRequest, res) => {
+    if (!isDatabaseConfigured()) {
+      standaloneAdminExtendHold(req, res);
+      return;
+    }
     try {
       const userRecord = await syncUser(req.user!.uid, req.user!.email ?? '');
       if (!isManagerOrAdmin(userRecord.role)) {
@@ -2320,7 +2487,9 @@ export function createApiApp(): Express {
       const uid = req.user!.uid;
       const email = (req.user!.email ?? '').toLowerCase();
       const name = typeof req.user!.name === 'string' ? req.user!.name : '';
-      const userRecord = await syncUser(uid, email, name);
+      const userRecord = isDatabaseConfigured()
+        ? await syncUser(uid, email, name)
+        : syncStandaloneUser(uid, email, name);
 
       const mode = req.body?.mode === 'staff' ? 'staff' : 'customer';
       if (mode === 'staff' && !isStaffRole(userRecord.role)) {
