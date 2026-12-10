@@ -1,0 +1,6 @@
+{
+  "name": "EventHall",
+  "description": "Architectural event venue discovery, inquiry, versioned quoting, conflict-safe reservation holds, and staff operations platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
